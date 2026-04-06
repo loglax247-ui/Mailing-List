@@ -1,4 +1,5 @@
 SUMMARY:
+
 RFM‑style segmentation using total net dollars + visualizations
 
 This project analyzes customer spending behavior using a cleaned mailing‑list dataset. It applies tier segmentation logic, calculates distribution percentages, and generates visualizations to help understand customer value over time. The workflow is designed to be transparent, reproducible, and portfolio‑ready.
