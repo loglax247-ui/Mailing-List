@@ -1,0 +1,262 @@
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+1. INGESTION - Load all raw CSV files into PostgreSQL while preserving original structure.
+
+A. Loaded all 3 customer files and supression file into staging tables:
+
+-stg_customers_1 - 3 and stg_do_not_promote
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+2. COMBINING - Creating a unified staging table with consistent schema
+
+A. Created a unified table staging_all
+
+INSERT INTO staging_all
+SELECT
+    "Customer Id",
+    "Customer Number",
+    "Name First",
+    "Name Last",
+    "Street Primary",
+    "City",
+    "State Id",
+    "Zip Code",
+    "Email",
+    "First Order Date",
+    "Months Since Last Purchase",
+    "Dollars Spent Last 12 Months"
+FROM stg_customers_1;
+INSERT INTO staging_all
+SELECT
+    "Customer Id",
+    "Customer Number",
+    "Name First",
+    "Name Last",
+    "Street Primary",
+    "City",
+    "State Id",
+    "Zip Code",
+    "Email",
+    "First Order Date",
+    "Months Since Last Purchase",
+    "Dollars Spent Last 12 Months"
+FROM stg_customers_2;
+INSERT INTO staging_all
+SELECT
+    "Customer Id",
+    "Customer Number",
+    "Name First",
+    "Name Last",
+    "Street Primary",
+    "City",
+    "State Id",
+    "Zip Code",
+    "Email",
+    "First Order Date",
+    "Months Since Last Purchase",
+    "Dollars Spent Last 12 Months"
+FROM stg_customers_3;
+
+B. Ensured consistent column naming 
+
+ALTER TABLE table_name
+RENAME COLUMN column_name TO new_column_name
+
+C. Create an identical table to insert cleaned values
+
+CREATE TABLE cleaned_customers AS
+SELECT *
+FROM staging_all;
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+3. CLEANING - Systematically clean each column using SQL checks and transformations
+
+3a. Column Profiling (first 50 rows)
+
+--Used sampling to identify formatting issues:
+
+SELECT DISTINCT "Zip Code"
+FROM staging_all
+ORDER BY 1
+LIMIT 50;
+
+3b. Basic Cleaning Checks
+
+--Length validation
+
+SELECT DISTINCT LENGTH("State Id")
+FROM staging_all;
+
+-- Upper/lower case consistency 
+
+SELECT DISTINCT "State Id"
+FROM staging_all
+WHERE "State Id" != UPPER("State Id");
+
+-- Locating white/blank spaces
+
+SELECT DISTINCT "State Id"
+FROM staging_all
+WHERE "State Id" != TRIM("State Id");
+
+
+3c. Advanced Cleaning (City, Address, and other free-text fields)
+
+SELECT 
+    "City",
+    INITCAP(
+        REGEXP_REPLACE(
+            SPLIT_PART("City", '/', 1),
+            '[^A-Za-z ]',
+            '',
+            'g'
+        )
+    ) AS city_clean_test
+FROM staging_all
+LIMIT 50;
+
+3d. Name field cleaning 
+
+--Casing, punctuation, whitespace, and invalid characters
+
+SELECT 
+    "Name First",
+    NULLIF(
+        INITCAP(
+            REGEXP_REPLACE(
+                REGEXP_REPLACE(
+                    TRIM("Name First"),
+                    '[^A-Za-z'' -]', '', 'g'
+                ),
+                ' +', ' ', 'g'
+            )
+        ),
+        ''
+    ) AS name_first_clean_test
+FROM staging_all
+LIMIT 50;
+
+3e. Date normalization
+
+--Converting text into proper date timestampe
+
+SELECT 
+    "First Order Date",
+    TO_TIMESTAMP("First Order Date", 'MM/DD/YY HH12:MI AM')::date AS first_order_date_clean_test
+FROM staging_all
+LIMIT 50;
+
+
+3f. Numeric field validation
+
+--Months since last purchase, just needed to confirm that there were 13 distinct entries from 0-13
+
+SELECT DISTINCT "Months Since Last Purchase"
+FROM staging_all
+ORDER BY 1
+LIMIT 50;
+
+
+--Dollar amounts, neede to find invalid formats (looking for weird patterns, invalid characters)
+
+SELECT DISTINCT "Dollars Spent Last 12 Months"
+FROM staging_all
+ORDER BY 1;
+
+SELECT "Dollars Spent Last 12 Months"
+FROM staging_all
+WHERE "Dollars Spent Last 12 Months" !~ '^[0-9]+(\.[0-9]+)?$';
+
+
+3g. Applying cleaned data to the cleaned table
+
+--Add the column (same as the staging_table column name + clean or cleaned, and then create an update statement using
+the same logic as the cleaning query)
+
+ALTER TABLE cleaned_customers
+ADD COLUMN first_order_date_clean::text;
+
+UPDATE cleaned_customers
+SET first_order_date_clean = TO_TIMESTAMP("First Order Date", 'MM/DD/YY HH12:MI AM')::date;
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+4. DEDUPLICATION - One row, one customer
+
+--Using customer_nbr_clean as the primary key, I ran the following script to check for duplicates.
+
+SELECT customer_nbr_clean, COUNT(*)
+FROM cleaned_customers
+GROUP BY customer_nbr_clean
+HAVING COUNT(*) > 1
+ORDER BY COUNT(*) DESC;
+
+--After confirming the existence of duplicates, I used this script to create a new deduplication table that only
+included the most recent date in first_order_date_clean.
+
+CREATE TABLE cleaned_customers_deduped AS
+SELECT DISTINCT ON (customer_nbr_clean) *
+FROM cleaned_customers
+ORDER BY customer_nbr_clean, first_order_date_clean DESC;
+
+--Ran the count script again to confirm 0 results in the new table.
+
+SELECT customer_nbr_clean, COUNT(*)
+FROM cleaned_customers_deduped
+GROUP BY customer_nbr_clean
+HAVING COUNT(*) > 1;
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+5. SUPPRESSION - Remove customers who appear in the Do Not Promote file
+
+--Deduplicated supression file using the customer number column as a primary key.
+
+CREATE TABLE do_not_promote_file_v1_deduped AS
+SELECT DISTINCT "Customer Number"
+FROM stg_do_not_promote_file_v1;
+
+--Previewed the number of rows that would be affected in the main file.
+
+SELECT a."Customer Number"
+FROM do_not_promote_file_v1_deduped a
+JOIN cleaned_customers_deduped b
+ON a."Customer Number" = b.customer_nbr_clean;
+
+--Deleted the suppressed customers
+
+DELETE FROM cleaned_customers_deduped b
+USING do_not_promote_file_v1_deduped a
+WHERE a."Customer Number" = b.customer_nbr_clean;
+
+--Confirm that the suppression worked (should return 0 results).
+
+SELECT COUNT(*)
+FROM cleaned_customers_deduped b
+JOIN do_not_promote_file_v1_deduped a
+ON a."Customer Number" = b.customer_nbr_clean;
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+6. EXPORT - Get a clean CSV file ready for analysis
+
+
+-- Get Final Row Counts 
+
+--------Final mailing list count - 74,748
+
+select count(*)
+from cleaned_customers_deduped;
+
+--------Rows after deduplication - 75,136
+
+select count(*)
+FROM cleaned_customers
+
+
+--Create a final table sorted by primary key (customer_nbr_clean)
+
+SELECT *
+FROM cleaned_customers_deduped
+ORDER BY customer_nbr_clean;
+
+
+Export to CSV.
+
+
+
+
